@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.vscode/
+*.local.json
+*.sqlite*
+*.wav
+*.mp3
+*.log
+.DS_Store
+Thumbs.db

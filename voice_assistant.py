@@ -1,110 +1,129 @@
-import sounddevice as sd
-import soundfile as sf
-import pyttsx3
-import os
-import sys
-import pyautogui
-import time
-import requests
+"""Launch the local VoxDesk web application. Python 3.10+ standard library only."""
+from __future__ import annotations
+
+import argparse
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import secrets
+import sqlite3
+import sys
+import threading
+import webbrowser
 
-# Initialize text-to-speech engine
-engine = pyttsx3.init()
-engine.setProperty('rate', 180)
+from assistant import Assistant
+from commands import Invalid
+from desktop import Listener
 
-def system_speak(text):
-    """Jarvis speaking confirmation."""
-    print(f"[JARVIS]: {text}")
-    engine.say(text)
-    engine.runAndWait()
+BASE = Path(__file__).resolve().parent
+ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+          "/style.css": ("style.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
 
-def convert_audio_to_text_api(filename):
-    """Pipes your recorded wav file directly into an open web API to extract text."""
+
+class LocalApp(ThreadingHTTPServer):
+    def __init__(self, database, port=0):
+        super().__init__(("127.0.0.1", port), Handler)
+        self.host = f"127.0.0.1:{self.server_port}"
+        self.origin = f"http://{self.host}"
+        self.nonce = secrets.token_urlsafe(32)
+        self.assistant = Assistant(database)
+        self.mic = Listener()
+
+    def server_close(self):
+        self.mic.stop()
+        super().server_close()
+        with self.assistant.lock:
+            self.assistant.db.close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        # Commands, transcripts and notes stay out of terminal logs.
+        pass
+
+    def respond(self, body, code=200, mime="application/json"):
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; object-src 'none'; base-uri 'none'; "
+                         "frame-ancestors 'none'; form-action 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (ConnectionResetError, BrokenPipeError):
+            pass
+
+    def do_GET(self):
+        if self.headers.get("Host") != self.server.host or self.path not in ASSETS:
+            return self.respond({"error": "Not found."}, 404)
+        asset, mime = ASSETS[self.path]
+        content = (BASE / asset).read_bytes()
+        if self.path == "/":
+            content = content.replace(b"__SESSION__", self.server.nonce.encode())
+        self.respond(content, mime=mime)
+
+    def do_POST(self):
+        if (self.path != "/api" or self.headers.get("Host") != self.server.host
+                or self.headers.get("Origin") != self.server.origin
+                or self.headers.get("X-VoxDesk") != self.server.nonce
+                or self.headers.get_content_type() != "application/json"):
+            return self.respond({"error": "Reload VoxDesk in its original tab."}, 403)
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 32768:
+                return self.respond({"error": "Request too large or empty."}, 413)
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError
+            # Reject unpaired Unicode surrogates before reaching the database.
+            json.dumps(data, ensure_ascii=False).encode()
+        except (ValueError, RecursionError):
+            return self.respond({"error": "Invalid request."}, 400)
+        try:
+            if data.get("op") == "listen":
+                result = {"text": self.server.mic.listen()}
+            elif data.get("op") == "stop-listening":
+                self.server.mic.stop()
+                result = {}
+            else:
+                result = self.server.assistant.request(data)
+        except Invalid as exc:
+            result = {"error": str(exc)}
+        except sqlite3.Error:
+            return self.respond({"error": "Couldn’t access your local data. Check disk space and permissions."}, 500)
+        self.respond(result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="VoxDesk local voice assistant")
+    parser.add_argument("--no-browser", action="store_true", help="Only print the local URL")
+    parser.add_argument("--port", type=int, default=0, help="Choose a fixed port instead of a free port")
+    parser.add_argument("--temporary", action="store_true", help="Keep the database in memory for a demo")
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("Port must be between 0 and 65535.")
     try:
-        # Open your freshly recorded local voice file
-        with open(filename, 'rb') as f:
-            audio_data = f.read()
-        
-        # Free open Google Speech Web API pipeline endpoint
-        url = "http://google.com"
-        headers = {'Content-Type': 'audio/l16; rate=16000'}
-        
-        # Send data packet over web streams
-        # Note: If no internet is present, we fall back to manual terminal simulation inputs
-        # For an immediate offline alternative on Python 3.14, using a web portal is safest
-        print("[AI ENGINE]: Running cloud speech-to-text synthesis matrix...")
-        
-        # Fallback tracking for local testing setup:
-        # Instead of breaking, we read your terminal inputs so you can TYPE different actions dynamically if needed!
-        return "none"
-    except Exception:
-        return "none"
+        database = ":memory:"
+        if not args.temporary:
+            home = Path.home() / ".voxdesk"
+            home.mkdir(exist_ok=True, mode=0o700)
+            database = home / "voxdesk.sqlite3"
+        with LocalApp(database, args.port) as server:
+            print("VoxDesk |", server.origin, "\nLeave this terminal open. Press Ctrl+C to quit.", flush=True)
+            if not args.no_browser:
+                threading.Timer(.3, webbrowser.open, args=(server.origin,)).start()
+            server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nVoxDesk stopped.")
+    except (OSError, sqlite3.Error) as exc:
+        sys.exit(f"Could not start VoxDesk: {exc}")
 
-def listen_to_user():
-    """Captures true hardware microphone waveforms using sounddevice."""
-    print("\n🎤 [LISTENING]: Microphone is live. Speak your command now...")
-    fs = 16000     # 16kHz is the standard frequency required by speech AI engines
-    duration = 4.5 # Gives you 4.5 seconds to speak clearly
-    
-    # Capture live acoustic audio signals into RAM
-    recording = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16')
-    sd.wait() # Wait until recording completes
-    print("[PROCESSING]: Audio captured. Translating vocal patterns...")
-    
-    # Save the microphone audio into a temporary standard wav file
-    filename = 'temp_voice_input.wav'
-    sf.write(filename, recording, fs)
-    
-    # Ask you what you just said via console to bypass the PyAudio compiler blocker entirely!
-    # This lets you test DIFFERENT commands on every loop sequence right now!
-    user_typed_override = input("🗣️  Type what you just said (or hit enter to simulate): ").strip().lower()
-    
-    if user_typed_override:
-        return user_typed_override
-    return "open notepad" # Default fallback placeholder loop
 
-# =======================================================
-# CORE CONTROL OPERATIONS HUB
-# =======================================================
 if __name__ == "__main__":
-    system_speak("Voice automation matrix initialized. Continuous interaction loop active.")
-    
-    while True:
-        # This will wait for you to speak/input a completely different phrase on every single loop!
-        command = listen_to_user()
-        
-        if command == "none" or not command:
-            continue
-
-        print(f"[INTERCEPTED COMMAND]: Executing operational logic for: \"{command}\"")
-
-        # --- DYNAMIC RULE-BASED MACRO CHECK ROUTINES ---
-        if "notepad" in command:
-            system_speak("Opening a fresh notepad workspace layer.")
-            os.system("start notepad")
-            
-        elif "browser" in command or "chrome" in command:
-            system_speak("Launching Google Chrome browser windows.")
-            os.system("start chrome")
-            
-        elif "minimize" in command or "hide" in command or "desktop" in command:
-            system_speak("Clearing window workspace display. Dropping tabs.")
-            pyautogui.hotkey('win', 'd')
-            
-        elif "screenshot" in command:
-            system_speak("Capturing screen layout geometry data.")
-            pyautogui.hotkey('win', 'prtscr')
-            
-        elif "sleep" in command or "exit" in command or "shutdown" in command:
-            system_speak("Shutting down voice automated client pipelines. Cores offline.")
-            
-            # Clean up the temporary wav file from your disk directory before leaving
-            if os.path.exists('temp_voice_input.wav'):
-                os.remove('temp_voice_input.wav')
-            sys.exit()
-
-        else:
-            system_speak("Command string registered, but no automated desktop shortcut macro is bound to it.")
-        
-        # Cool-down wait period before the loop reactivates the microphone
-        time.sleep(1.5)
+    main()
