@@ -14,9 +14,10 @@ from datetime import datetime
 import commands
 from commands import DESKTOP, Invalid, Step
 import desktop
+import targets
 
 DEFAULTS = {
-    "theme": "dark", "speak": False,
+    "theme": "dark", "speak": True,
     "engine": "windows" if desktop.WINDOWS else "browser",
     "language": "en-IN",
 }
@@ -86,20 +87,32 @@ class Assistant:
         self.db.execute("INSERT INTO activity(kind,source,created) VALUES(?,?,?)", (kind, source, self.clock()))
         self.db.execute("DELETE FROM activity WHERE id <= (SELECT max(id) - 50 FROM activity)")
 
+    def vocabulary(self, confirming=False):
+        if confirming:
+            return ["confirm sleep", "confirm action", "cancel", "no", "stop", "do not proceed"]
+        with self.lock:
+            phrases = ["run " + row["name"] for row in self.db.execute("SELECT name FROM routines")]
+        phrases += [p for examples in commands.PHRASES.values() for p in examples]
+        phrases += ["open " + name for name in (*targets.SITES, *targets.FOLDERS)]
+        phrases += ["open " + name for name in targets.INDEX.read().values() if len(name) < 65]
+        phrases += [f"focus for {n} minutes" for n in (5, 10, 15, 20, 25, 30, 45, 60)]
+        return list(dict.fromkeys(commands.normalize(p) for p in phrases))[:700]
+
     def prepare(self, steps, source):
         now = time.monotonic()
         self.pending = {k: t for k, t in self.pending.items() if t.expires > now}
         if len(self.pending) >= 32:
             del self.pending[next(iter(self.pending))]
         ticket = secrets.token_urlsafe(24)
-        self.pending[ticket] = Ticket(now + 120, steps, source)
-        return {"preview": [{"label": s.label, "problem": desktop.reason(s.kind) if s.kind in DESKTOP else ""}
-                            for s in steps], "ticket": ticket}
+        sleep = steps[0].kind == "sleep"
+        self.pending[ticket] = Ticket(now + (30 if sleep else 120), steps, source)
+        return {"preview": [{"label": s.label, "problem": targets.problem(s) if s.kind in DESKTOP else ""}
+                            for s in steps], "ticket": ticket, "sleep": sleep, "source": source}
 
     def validate(self, steps):
         for step in steps:
             if step.kind in DESKTOP:
-                error = desktop.reason(step.kind)
+                error = targets.problem(step)
                 if error:
                     raise Invalid(error)
             if step.kind in ("pause", "resume"):
@@ -111,7 +124,7 @@ class Assistant:
         key = step.kind
         now = datetime.fromtimestamp(self.clock())
         if key in DESKTOP:
-            return desktop.launch(key), None
+            return targets.execute(step), None
         if key == "note":
             self.db.execute("INSERT INTO notes(body,created) VALUES(?,?)", (step.value, self.clock()))
             return "Saved to your notes.", None
@@ -185,7 +198,9 @@ class Assistant:
                 raise Invalid("Choose a short name using letters, numbers, spaces or hyphens.")
             name = " ".join(name.split())
             body = commands.clean(data.get("body"))
-            commands.parse(body)
+            steps = targets.prepare(commands.parse(body))
+            if any(step.kind == "sleep" for step in steps):
+                raise Invalid("Sleep must be requested separately, outside a routine.")
             try:
                 self.db.execute("INSERT INTO routines(name,body) VALUES(?,?)", (name, body))
             except sqlite3.IntegrityError as exc:
@@ -207,21 +222,45 @@ class Assistant:
                 return {}
             if not item or time.monotonic() >= item.expires:
                 raise Invalid("This preview has expired or was used. Run the command again.")
+            if data.get("via") == "voice":
+                phrase = "confirm sleep" if item.steps[0].kind == "sleep" else "confirm action"
+                heard = data.get("heard")
+                score = data.get("confidence")
+                if (not isinstance(heard, str) or heard.strip().lower().rstrip(".!?") != phrase
+                        or (score is not None and (type(score) not in (int, float) or not .78 <= score <= 1))):
+                    raise Invalid("I didn’t hear a clear confirmation. Cancelled.")
+            elif item.steps[0].kind == "sleep" and data.get("via") != "sleep-button":
+                raise Invalid("Sleep needs a separate confirmation.")
             return self.run(item.steps, item.source)
         if op != "command":
             raise Invalid("Unknown request.")
         source = data.get("source", "Typed")
         if source not in ("Voice", "Typed", "Button"):
             raise Invalid("Invalid input method.")
+        confidence = data.get("confidence")
+        if source == "Voice" and confidence is not None:
+            if type(confidence) not in (float, int) or not .58 <= confidence <= 1:
+                return {"error": "I didn’t hear that clearly.", "retry": True}
         raw = commands.clean(data.get("text"))
         routine = re.fullmatch(r"run (.+?)[.!?]?", raw, re.I)
         if routine:
             row = self.db.execute("SELECT body FROM routines WHERE name=? COLLATE NOCASE", (routine[1],)).fetchone()
-            if not row:
-                raise Invalid("No routine with that name. Open Routines to see the list.")
-            return self.prepare(commands.parse(row[0]), source)
-        steps = commands.parse(raw)
+            if row:
+                steps = targets.prepare(commands.parse(row[0]))
+                if any(step.kind == "sleep" for step in steps):
+                    raise Invalid("Ask for sleep separately, outside a routine.")
+                return self.prepare(steps, source)
+        try:
+            steps = targets.prepare(commands.parse(raw))
+        except Invalid as exc:
+            return {"error": str(exc), "suggestion": exc.suggestion, "retry": source == "Voice"}
         first = steps[0].kind
+        # Immediate launch is limited to a single clear, exact voice match.
+        trusted = {"notepad", "calculator", "explorer", "browser", "chrome", "code", "github"}
+        if (source == "Voice" and confidence is not None and confidence >= .80
+                and len(steps) == 1 and (first in trusted or steps[0].direct)
+                and not data.get("preview")):
+            return self.run(steps, source)
         replacing = first == "timer" and self.timer()["state"] in {"running", "paused"}
         if len(steps) > 1 or first in DESKTOP or replacing or data.get("preview") is True:
             return self.prepare(steps, source)

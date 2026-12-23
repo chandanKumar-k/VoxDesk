@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import secrets
@@ -13,7 +14,8 @@ import webbrowser
 
 from assistant import Assistant
 from commands import Invalid
-from desktop import Listener
+from desktop import Listener, WINDOWS
+from targets import INDEX
 
 BASE = Path(__file__).resolve().parent
 ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
@@ -86,11 +88,21 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RecursionError):
             return self.respond({"error": "Invalid request."}, 400)
         try:
-            if data.get("op") == "listen":
-                result = {"text": self.server.mic.listen()}
-            elif data.get("op") == "stop-listening":
-                self.server.mic.stop()
-                result = {}
+            if data.get("op") in ("listen", "stop-listening", "listen-status"):
+                session = data.get("session")
+                if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9-]{8,64}", session):
+                    raise Invalid("Invalid microphone session.")
+                if data["op"] == "stop-listening":
+                    self.server.mic.stop(session)
+                    result = {}
+                elif data["op"] == "listen-status":
+                    result = {"ready": self.server.mic.status(session)}
+                else:
+                    language = data.get("language", "en-IN")
+                    if language not in ("en-IN", "en-US", "en-GB"):
+                        raise Invalid("Select an English language in Settings.")
+                    hints = self.server.assistant.vocabulary(data.get("confirming") is True)
+                    result = self.server.mic.listen(session, language, hints)
             else:
                 result = self.server.assistant.request(data)
         except Invalid as exc:
@@ -116,6 +128,8 @@ def main():
             database = home / "voxdesk.sqlite3"
         with LocalApp(database, args.port) as server:
             print("VoxDesk |", server.origin, "\nLeave this terminal open. Press Ctrl+C to quit.", flush=True)
+            if WINDOWS:
+                threading.Thread(target=INDEX.read, daemon=True).start()
             if not args.no_browser:
                 threading.Timer(.3, webbrowser.open, args=(server.origin,)).start()
             server.serve_forever()

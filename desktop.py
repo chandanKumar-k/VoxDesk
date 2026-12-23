@@ -16,63 +16,136 @@ WINDOWS = sys.platform == "win32"
 ROOT = Path(__file__).resolve().parent
 WINDOWS_DIR = Path(os.environ.get("SystemRoot", r"C:\Windows"))
 SHELL = WINDOWS_DIR / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+SLEEP = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+$ok = [System.Windows.Forms.Application]::SetSuspendState(
+    [System.Windows.Forms.PowerState]::Suspend, $false, $false)
+if (-not $ok) { exit 4 }
+"""
 SPEECH = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.Encoding]::UTF8
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$inputData = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Speech
 $engines = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
-$choice = $engines | Where-Object { $_.Culture.Name -like 'en-*' } | Select-Object -First 1
+$choice = $engines | Where-Object { $_.Culture.Name -eq $inputData.language } | Select-Object -First 1
+if (-not $choice) {
+    $choice = $engines | Where-Object { $_.Culture.Name -like 'en-*' } | Select-Object -First 1
+}
 if (-not $choice) { exit 3 }
-$engine = New-Object System.Speech.Recognition.SpeechRecognitionEngine -ArgumentList $choice
+$engine = [System.Speech.Recognition.SpeechRecognitionEngine]::new($choice)
 try {
-    $engine.LoadGrammar((New-Object System.Speech.Recognition.DictationGrammar))
+    $engine.LoadGrammar([System.Speech.Recognition.DictationGrammar]::new())
+    # Phrase hints complement free dictation. If a recognizer rejects the
+    # additional grammar, retain normal dictation.
+    try {
+        $choices = [System.Speech.Recognition.Choices]::new([string[]]$inputData.phrases)
+        $builder = [System.Speech.Recognition.GrammarBuilder]::new()
+        $builder.Culture = $choice.Culture
+        $builder.Append($choices)
+        $engine.LoadGrammar([System.Speech.Recognition.Grammar]::new($builder))
+    } catch {}
     $engine.SetInputToDefaultAudioDevice()
+    [Console]::WriteLine('READY')
+    [Console]::Out.Flush()
     $answer = $engine.Recognize([TimeSpan]::FromSeconds(7))
-    if ($null -ne $answer) { [Console]::Write($answer.Text) }
+    if ($null -ne $answer) {
+        $result = @{text=$answer.Text;confidence=$answer.Confidence}
+        [Console]::Write(($result | ConvertTo-Json -Compress))
+    }
 } finally { $engine.Dispose() }
 """
 
 
+def powershell(script, timeout=8):
+    result = subprocess.run(
+        [str(SHELL), "-NoProfile", "-NonInteractive", "-Command", script],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True, timeout=timeout)
+    return result.stdout.decode("utf-8-sig", errors="replace")
+
+
+def suspend():
+    if not WINDOWS or not SHELL.is_file():
+        raise Invalid("Sleep requires Windows with Windows PowerShell.")
+    try:
+        # This call can return after wake. Never fall back to shutdown or hibernation.
+        powershell(SLEEP, timeout=None)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Invalid("Windows couldn’t enter sleep. Check your device’s power settings.") from exc
+    return "Windows accepted the sleep request."
+
+
 class Listener:
-    """Own at most one microphone session. Cancellation never targets another process."""
+    """One local capture at a time, with readiness and cancellation scoped to a session."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.active = None
+        self.session = None
+        self.ready = False
+        self.cancelled = set()
 
-    def stop(self):
+    def status(self, session):
         with self.lock:
+            return self.ready and self.session == session
+
+    def stop(self, session=None):
+        with self.lock:
+            if session is not None and session != self.session:
+                # A click on Stop can race the Start menu lookup.
+                if len(self.cancelled) >= 32:
+                    self.cancelled.clear()
+                self.cancelled.add(session)
+                return
             if self.active is not None and self.active.poll() is None:
                 self.active.kill()
 
-    def listen(self):
+    def listen(self, session, language, phrases):
         if not WINDOWS or not SHELL.is_file():
             raise Invalid("Local speech needs Windows PowerShell. Choose browser speech in Settings or type.")
+        payload = json.dumps({"language": language, "phrases": phrases}).encode("ascii")
         with self.lock:
+            if session in self.cancelled:
+                self.cancelled.discard(session)
+                raise Invalid("Listening cancelled.")
             if self.active is not None:
                 raise Invalid("The microphone is already in use. Try again in a moment.")
             try:
                 process = subprocess.Popen(
                     [str(SHELL), "-NoProfile", "-NonInteractive", "-Command", SPEECH],
-                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except OSError as exc:
                 raise Invalid("Windows speech could not start. Try browser speech or type.") from exc
             self.active = process
+            self.session = session
+            self.ready = False
+        # Bound both startup and recognition. Read a readiness line before waiting for the result.
+        watchdog = threading.Timer(23, self.stop, (session,))
+        watchdog.start()
         try:
-            output, _ = process.communicate(timeout=18)
+            with process:
+                process.stdin.write(payload)
+                process.stdin.close()
+                if process.stdout.readline().strip() == b"READY":
+                    with self.lock:
+                        self.ready = True
+                raw = process.stdout.read().decode("utf-8-sig", errors="replace").strip()
             if process.returncode:
-                raise Invalid("Check Windows microphone access and the English speech pack, or choose browser speech in Settings.")
-            text = output.decode("utf-8-sig", errors="replace").strip()
-            if not text:
-                raise Invalid("I didn’t hear a command. Try again or type below.")
-            return text
-        except subprocess.TimeoutExpired as exc:
-            process.kill()
-            process.communicate()
-            raise Invalid("Listening timed out. Try a shorter phrase or type it instead.") from exc
+                raise Invalid("Check your Windows microphone and English speech pack, or select Browser speech in Settings.")
+            if not raw:
+                return {"text": "", "confidence": 0}
+            value = json.loads(raw)
+            return {"text": value["text"].strip(), "confidence": float(value["confidence"])}
+        except (OSError, AttributeError, TypeError, ValueError, KeyError) as exc:
+            raise Invalid("Windows speech was interrupted. Try again or select Browser speech in Settings.") from exc
         finally:
+            watchdog.cancel()
             with self.lock:
-                self.active = None
+                self.active = self.session = None
+                self.ready = False
 
 
 def project_files():
@@ -123,6 +196,8 @@ def application(key):
 
 
 def reason(key):
+    if key == "sleep":
+        return "" if WINDOWS and SHELL.is_file() else "Sleep requires Windows with Windows PowerShell."
     if key in {"github", "browser"}:
         return ""
     if key in {"screenshot", "desktop"}:
@@ -139,6 +214,8 @@ def reason(key):
 
 
 def launch(key):
+    if key == "sleep":
+        return suspend()
     error = reason(key)
     if error:
         raise Invalid(error)

@@ -117,17 +117,17 @@ async function refresh() {
 async function preference(key,value) {
   const r=await api('prefs',{key,value});
   if(r.error) problem(r.error);
-  if(key==='speak' && !value) window.speechSynthesis?.cancel();
+  if(key==='speak' && !value) {cancelFollowUp(); window.speechSynthesis?.cancel();}
 }
 function speak(text) {
-  if(!state?.prefs.speak || !text || activeMic || !window.speechSynthesis) return;
+  if(!state?.prefs.speak || !text || activeMic || followUp || !window.speechSynthesis) return;
   speechSynthesis.cancel();
   const utterance=new SpeechSynthesisUtterance(text);
   utterance.lang=state.prefs.language;
   speechSynthesis.speak(utterance);
 }
 function changePage(name) {
-  if(activeMic) stopMic();
+  if(activeMic || followUp) stopMic();
   page=name;
   document.querySelectorAll('.page').forEach(n=>n.hidden=n.id!==name);
   document.querySelectorAll('nav button').forEach(n=>{
@@ -141,7 +141,7 @@ function changePage(name) {
 document.querySelectorAll('[data-page]').forEach(n=>n.onclick=()=>changePage(n.dataset.page));
 
 function openModal(title) {
-  if(activeMic) stopMic();
+  if(activeMic || followUp) stopMic();
   $('modalTitle').textContent=title;
   $('modalError').hidden=true;
   body.replaceChildren();
@@ -152,7 +152,8 @@ function closeModal() {
 }
 $('close').onclick=closeModal;
 modal.onclose=()=>{
-  if(ticket) {
+  if(ticket && !modal.open) {
+    stopMic();
     const old=ticket;
     ticket=null;
     api('discard',{ticket:old});
@@ -180,8 +181,13 @@ function dialogField(title, multi, placeholder, max) {
 }
 function preview(r) {
   ticket=r.ticket;
-  openModal('Review actions');
-  body.append(el('p','','Check the steps before continuing. This preview expires in two minutes.'));
+  openModal(r.sleep?'Put this laptop to sleep?':'Review actions');
+  const phrase=r.sleep?'confirm sleep':'confirm action';
+  const blocked=r.preview.some(s=>s.problem);
+  const handsFree=r.source==='Voice' && !blocked && !document.hidden;
+  const info=r.sleep?'Save your work first. Sleep requires confirmation within 30 seconds.':
+    'Check the steps before continuing. This preview expires in two minutes.';
+  body.append(el('p','',info));
   const list=el('ol');
   for(const step of r.preview) {
     const li=el('li','',step.label);
@@ -192,13 +198,23 @@ function preview(r) {
   if(['running','paused'].includes(state.timer.state) && r.preview.some(s=>s.label.includes('minute focus timer'))) {
     body.append(el('p','','Starting a new timer replaces your current session.'));
   }
-  const ok=footer(r.preview.length===1?'Run action':'Run '+r.preview.length+' steps',async()=>{
-    const approved=ticket;
+  const hint=el('p','','Say “'+phrase+'” or “cancel”.');
+  if(handsFree) body.append(hint);
+  async function approve(fields) {
+    if(!ticket || ticket!==r.ticket) return;
     ticket=null;
+    stopMic();
     closeModal();
-    await handle(await api('confirm',{ticket:approved}));
-  });
-  ok.disabled=r.preview.some(s=>s.problem);
+    await handle(await api('confirm',{ticket:r.ticket,...fields}));
+  }
+  const buttonLabel=r.sleep?'Sleep now':r.preview.length===1?'Run action':'Run '+r.preview.length+' steps';
+  const ok=footer(buttonLabel,()=>approve({via:r.sleep?'sleep-button':'button'}));
+  ok.disabled=blocked;
+  if(handsFree) {
+    const lead=r.sleep?'Put your laptop to sleep?':r.preview.length===1?
+      r.preview[0].label+'?':'Review these '+r.preview.length+' steps.';
+    promptThenListen(lead+' Say '+phrase+' or cancel.',{id:ticket,phrase,hint,approve});
+  }
 }
 async function handle(r) {
   if(r.error) {
@@ -214,16 +230,23 @@ async function handle(r) {
   else if(r.reply) toast(r.reply);
   speak(r.reply);
 }
-async function run(text,source='Button') {
+async function run(text,source='Button',confidence=null,attempt=0) {
   if(!text.trim() || busy) return;
   $('transcript').hidden=source!=='Voice';
   if(source==='Voice') $('transcript').textContent='Heard “'+text+'”';
-  if(activeMic) stopMic();
+  if(activeMic || followUp) stopMic();
   busy=true;
   feedback('');
   try {
-    const result=await api('command',{text,source});
-    if(!result.error && query.value===text) query.value='';
+    const result=await api('command',{text,source,confidence});
+    if(source==='Voice' && result.retry) {
+      if(!modal.open && page==='home' && !document.hidden && query!==document.activeElement) {
+        retryVoice(result.error,attempt,result.suggestion);
+      }
+      return;
+    }
+    if(source==='Typed' && !result.error && query.value===text) query.value='';
+    if(source==='Voice' && !result.error) query.readOnly=query!==document.activeElement;
     await handle(result);
   } finally {busy=false;}
 }
@@ -231,6 +254,7 @@ $('command').onsubmit=e=>{e.preventDefault();run(query.value,'Typed');};
 function fillCommand(text) {
   closeModal();
   changePage('home');
+  manualInput();
   query.value=text;
   query.focus();
   feedback('');
@@ -239,7 +263,7 @@ function fillCommand(text) {
 function palette() {
   if(!state) return;
   openModal('All commands');
-  body.append(el('p','','Choose an example to edit it. Connect actions with “then”.'));
+  body.append(el('p','','You can also say “Open” followed by a Start menu app or a website. Connect actions with “then”.'));
   const search=dialogField('Find a command',false,'Search commands…',80);
   const list=el('div','choices');
   const draw=()=>{
@@ -272,8 +296,8 @@ function settings() {
   const engines=[['browser','Browser speech']];
   if(state.windows) engines.unshift(['windows','Windows speech · local']);
   select('Microphone engine','engine',engines);
-  select('Browser speech and reply language','language',[['en-IN','English (India)'],['en-US','English (US)'],['en-GB','English (UK)']]);
-  body.append(el('p','','Windows mode uses an installed English speech recognizer. Browser speech and spoken replies may use online services. The microphone only starts when you ask.'));
+  select('Preferred speech language','language',[['en-IN','English (India)'],['en-US','English (US)'],['en-GB','English (UK)']]);
+  body.append(el('p','','Windows mode uses an installed English speech recognizer. Browser speech and spoken replies may use online services. When you start a command, VoxDesk can listen again for one retry or confirmation. Press Esc to stop.'));
   body.append(el('p','','Press Ctrl + Space to listen, Ctrl + K for commands, or / to type. Use Esc to cancel listening or dismiss a preview.'));
   body.append(el('p','','Notes and preferences are stored locally. Use a private Windows account on shared computers.'));
   body.append(button('Done','primary',closeModal));
@@ -442,34 +466,101 @@ document.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
 setInterval(drawTimer,500);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden && !busy) refresh();});
 
-// A voice session is explicitly started and consumed once. Late results from
-// cancelled sessions cannot reach the command dispatcher.
-function micUI(listening) {
+// A user gesture starts a command. Only one retry or a separate confirmation
+// can follow it. Never listen in the background or while the prompt speaks.
+let followUp=null;
+function cancelFollowUp() {
+  if(!followUp) return;
+  const previous=followUp;
+  followUp=null;
+  clearTimeout(previous.timeout);
+  window.speechSynthesis?.cancel();
+}
+function promptThenListen(prompt, confirmation=null) {
+  cancelFollowUp();
+  if(document.hidden) return;
+  const pending={};
+  followUp=pending;
+  function begin() {
+    if(followUp!==pending) return;
+    clearTimeout(pending.timeout);
+    followUp=null;
+    if(document.hidden || activeMic || busy ||
+       (confirmation ? !modal.open || ticket!==confirmation.id : modal.open || page!=='home')) return;
+    listen(1,confirmation);
+  }
+  const after=()=>{
+    if(followUp!==pending) return;
+    clearTimeout(pending.timeout);
+    pending.timeout=setTimeout(begin,420);
+  };
+  if(!state.prefs.speak || !window.speechSynthesis) {
+    pending.timeout=setTimeout(begin,1550);
+    return;
+  }
+  speechSynthesis.cancel();
+  const utterance=new SpeechSynthesisUtterance(prompt);
+  utterance.lang=state.prefs.language;
+  utterance.onend=after;
+  utterance.onerror=after;
+  pending.timeout=setTimeout(()=>{
+    if(followUp===pending) {speechSynthesis.cancel(); after();}
+  },8000);
+  speechSynthesis.speak(utterance);
+}
+function retryVoice(message,attempt,suggestion=null) {
+  const retry=attempt===0;
+  const detail=message?.startsWith('I couldn’t match')?'I didn’t catch that.':message;
+  const next=retry?'Say it once more, or type below.':'Try the mic again or type your command below.';
+  feedback((detail||'I didn’t hear that clearly.')+' '+next,false,suggestion);
+  query.readOnly=false;
+  if(retry) {
+    const prompt=detail?.startsWith('More than one') || detail?.startsWith('I couldn’t find') ?
+      detail+' Or type the command.' : 'Could you say that again? You can also type the command.';
+    promptThenListen(prompt);
+  } else {
+    speak('I still didn’t catch that. Try the mic again or type the command.');
+    if(!document.hidden && !modal.open) query.focus();
+  }
+}
+function micUI(listening,ready=true) {
   $('mic').classList.toggle('listening',listening);
   $('mic').replaceChildren(icon(listening?'stop':'mic'));
   $('mic').setAttribute('aria-label',listening?'Cancel listening':'Start listening');
   $('mic').title=listening?'Cancel listening':'Start listening (Ctrl + Space)';
-  $('heading').textContent=listening?'Listening…':'How can I help?';
+  $('heading').textContent=listening?(ready?'Listening…':'Starting microphone…'):'How can I help?';
   $('micHint').hidden=listening;
   if(listening) $('transcript').hidden=true;
 }
 function stopMic() {
+  cancelFollowUp();
   const current=activeMic;
   activeMic=null;
   if(!current) return;
   clearTimeout(current.limit);
+  clearTimeout(current.poll);
   if(current.engine) current.engine.abort();
-  else api('stop-listening');
+  else if(current.session) api('stop-listening',{session:current.session});
   micUI(false);
 }
-async function listen() {
+function manualInput() {
+  stopMic();
+  query.readOnly=false;
+}
+query.addEventListener('focus',manualInput);
+query.addEventListener('pointerdown',manualInput);
+query.addEventListener('input',manualInput);
+query.readOnly=true;
+async function listen(attempt=0,confirmation=null) {
   if(activeMic) return stopMic();
-  if(!state || busy) return;
+  if(!state || busy || document.hidden) return;
+  cancelFollowUp();
+  const prefs=state.prefs;
   window.speechSynthesis?.cancel();
-  feedback('');
-  if(state.prefs.engine==='browser' && !sessionStorage.getItem('voice-info')) {
+  if(!attempt) feedback('');
+  if(prefs.engine==='browser' && !sessionStorage.getItem('voice-info')) {
     openModal('Use browser speech?');
-    body.append(el('p','','Your browser may send audio to its speech service for transcription. VoxDesk only listens for one command at a time. You can always type instead.'));
+    body.append(el('p','','Your browser may send audio to its speech service. VoxDesk can listen once more for a retry or confirmation. Press Esc to cancel, or type instead.'));
     footer('Use microphone',()=>{
       sessionStorage.setItem('voice-info','read');
       closeModal();
@@ -477,48 +568,95 @@ async function listen() {
     });
     return;
   }
+  if(query===document.activeElement) query.blur();
+  query.readOnly=!attempt;
   const current={};
   activeMic=current;
-  micUI(true);
-  function finish(text,error) {
+  function status(ready) {
+    if(current!==activeMic) return;
+    micUI(true,ready);
+    if(confirmation) confirmation.hint.textContent=ready?
+      'Listening… Say “'+confirmation.phrase+'” or “cancel”.':'Starting microphone…';
+  }
+  status(false);
+  function finish(text,error,confidence=null) {
     if(activeMic!==current) return;
     activeMic=null;
     clearTimeout(current.limit);
+    clearTimeout(current.poll);
     micUI(false);
-    if(error || !text) {
-      problem(error || 'I didn’t hear a command. Try again or type below.');
+    query.readOnly=false;
+    if(document.hidden) return;
+    if(confirmation) {
+      if(ticket!==confirmation.id || !modal.open) return;
+      const heard=(text||'').trim().toLowerCase().replace(/[.!?]+$/,'');
+      if(!error && heard===confirmation.phrase && (confidence===null || confidence>=.78)) {
+        return confirmation.approve({via:'voice',heard,confidence});
+      }
+      const canceled=['no','cancel','stop','do not proceed'].includes(heard);
+      closeModal();
+      const msg=canceled?'Cancelled.':'No clear confirmation. I cancelled the action.';
+      feedback(msg);
+      speak(msg);
       return;
     }
-    query.value=text;
-    run(text,'Voice');
+    if(error) {
+      problem(error);
+      speak('The microphone is unavailable. Check speech settings or type the command.');
+      return;
+    }
+    if(!text) return retryVoice('I didn’t hear a command.',attempt);
+    run(text,'Voice',confidence,attempt);
   }
-  if(state.prefs.engine==='windows') {
-    const result=await api('listen');
-    finish(result.text,result.error);
+  if(prefs.engine==='windows') {
+    current.session=crypto.randomUUID();
+    const params={session:current.session};
+    async function checkReady() {
+      if(current!==activeMic) return;
+      const response=await api('listen-status',params);
+      if(current!==activeMic) return;
+      if(response.ready) status(true);
+      else if(!response.error) current.poll=setTimeout(checkReady,180);
+    }
+    current.poll=setTimeout(checkReady,180);
+    const result=await api('listen',{...params,language:prefs.language,confirming:!!confirmation});
+    finish(result.text,result.error,result.confidence??null);
     return;
   }
   const Speech=window.SpeechRecognition || window.webkitSpeechRecognition;
-  if(!Speech) return finish('', 'Speech recognition is unavailable here. Use Ctrl + K for commands or type below.');
+  if(!Speech) return finish('', 'Speech recognition is unavailable here. Choose another engine in Settings or type below.');
   try {
     const recognition=current.engine=new Speech();
-    recognition.lang=state.prefs.language;
+    recognition.lang=prefs.language;
     recognition.continuous=false;
     recognition.interimResults=false;
-    recognition.onresult=e=>finish(e.results[0][0].transcript.trim());
+    recognition.onstart=()=>status(true);
+    recognition.onresult=e=>{
+      const first=e.results[0][0];
+      finish(first.transcript.trim(),null,Number.isFinite(first.confidence)?first.confidence:null);
+    };
     recognition.onerror=e=>finish('',({
       'not-allowed':'Microphone access is blocked. Allow it in browser settings or type below.',
+      'service-not-allowed':'Browser speech is blocked. Check permissions or switch engines.',
       'audio-capture':'No microphone detected. Check your input device or type below.',
       'network':'Browser speech could not connect. Try a different speech engine or type below.',
+      'language-not-supported':'Choose another English speech language in Settings.',
     })[e.error]);
     recognition.onend=()=>finish('');
-    current.limit=setTimeout(()=>{if(activeMic===current){stopMic();problem('Listening timed out. Try again.');}},18000);
+    current.limit=setTimeout(()=>{
+      if(activeMic===current) {finish('');recognition.abort();}
+    },18000);
     recognition.start();
   } catch {finish('','Cannot start the microphone. Check your speech settings.');}
 }
-$('mic').onclick=listen;
+$('mic').onclick=()=>listen();
+document.addEventListener('visibilitychange',()=>{if(document.hidden) stopMic();});
 document.addEventListener('keydown',e=>{
   if(modal.open || e.repeat) return;
-  if(e.key==='Escape') return stopMic();
+  if(e.key==='Escape') {
+    if(activeMic || followUp) feedback('Listening cancelled.');
+    return stopMic();
+  }
   if(e.ctrlKey && e.code==='Space') {
     e.preventDefault();
     if(page!=='home') changePage('home');
@@ -527,7 +665,7 @@ document.addEventListener('keydown',e=>{
     e.preventDefault();
     palette();
   } else if(e.key==='/' && !['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)) {
-    e.preventDefault();changePage('home');query.focus();
+    e.preventDefault();changePage('home');manualInput();query.focus();
   }
 });
 

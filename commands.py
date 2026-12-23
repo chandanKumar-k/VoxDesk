@@ -35,14 +35,21 @@ PHRASES = {
     "trading": ("Open trading dashboard", "stock", "open stock app", "trading", "open stock engine"),
     "map": ("Open route planner", "open map", "uber", "open uber app", "map"),
     "server": ("Start chat server", "chat server", "start server", "open chat server"),
-    "quiet": ("Go to sleep", "sleep", "exit", "shutdown", "stop listening", "quit"),
+    "quiet": ("Stop listening", "mute replies", "be quiet", "exit", "quit"),
+    "sleep": ("Put my laptop to sleep", "put laptop to sleep", "put the laptop to sleep",
+              "put my pc to sleep", "put the pc to sleep", "put my computer to sleep",
+              "put the computer to sleep", "put computer to sleep", "sleep my laptop",
+              "sleep my pc", "sleep my computer", "sleep mode", "go to sleep", "sleep",
+              "make my laptop sleep", "make my computer sleep", "make my pc sleep",
+              "put my laptop in sleep mode", "put my computer in sleep mode"),
 }
 PROJECTS = {"trading", "map", "server"}
 DESKTOP = PROJECTS | {"notepad", "calculator", "explorer", "browser", "chrome", "code",
-                      "github", "desktop", "screenshot"}
+                      "github", "desktop", "screenshot", "sleep", "app", "site", "folder"}
 ACTIONS = {
     "timer": "Start a focus timer", "pause": "Pause the timer", "reset": "Reset the timer",
     "resume": "Resume the timer", "note": "Save a private note",
+    "sleep": "Put this computer to sleep",
     "desktop": "Toggle the desktop with Windows + D",
     "screenshot": "Send Windows + Print Screen to save a full-screen capture",
     "browser": "Open a new browser tab", "quiet": "Mute spoken replies in this tab",
@@ -122,9 +129,13 @@ class Invalid(ValueError):
 class Step:
     kind: str
     value: str | int = ""
+    target: str = ""
+    direct: bool = False
 
     @property
     def label(self):
+        if self.kind in {"app", "site", "open", "folder"}:
+            return f"Open {self.value}"
         if self.kind == "timer":
             return f"Start a {self.value}-minute focus timer"
         if self.kind == "note":
@@ -168,6 +179,15 @@ def parse_one(raw):
         raise Invalid("Include the note text, for example “Note review binary trees”.")
     if not text or NEGATIVE.search(text):
         raise Invalid("Nothing ran. Try a direct command such as “Show commands”.")
+    launch = re.fullmatch(
+        r"(?:open|launch|start|run|go to|bring up|pull up|show me) (?:up )?(?:the |my )?(.+?)",
+        re.sub(r"(?:[, ]+please)?[.!?]*$", "", raw, flags=re.I), re.I)
+    if launch:
+        name = re.sub(r" (?:for me|please)$", "", launch[1], flags=re.I).strip()
+        if (not name or len(name) > 150 or not re.fullmatch(r"[\w .+()'’#-]+", name)
+                or re.search(r"\b(?:and|then|or)\b", name, re.I) or ".." in name):
+            raise Invalid("Say just one app name or website after “open”.")
+        return Step("open", name)
     raise Invalid("I couldn’t match that command. Nothing ran.", index().nearest(text))
 
 
@@ -191,6 +211,8 @@ def parse(text):
         text = parts[1] if len(parts) > 1 else ""
     if not steps:
         raise Invalid("Say or type a command first.")
+    if len(steps) > 1 and any(step.kind == "sleep" for step in steps):
+        raise Invalid("Ask for sleep on its own so you can confirm it separately.")
     if sum(s.kind in {"timer", "pause", "resume", "reset"} for s in steps) > 1:
         raise Invalid("Use one timer action at a time.")
     return steps
